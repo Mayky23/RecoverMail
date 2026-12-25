@@ -1,5 +1,10 @@
 # RecoverMail — MBOX Forensics Toolkit 📨
 
+![License](https://img.shields.io/badge/license-MIT-green)
+![Python](https://img.shields.io/badge/Python-3.9%2B-3776AB?logo=python&logoColor=white)
+![Forensics](https://img.shields.io/badge/MBOX-forense-556B2F)
+![Version](https://img.shields.io/badge/version-1.0.0-blue)
+
 Suite forense para **analizar archivos MBOX** (aunque no tengan extensión), extraer metadatos, cuerpos y adjuntos (solo metadatos), y generar informes **PDF / HTML / JSON** sin modificar el original.
 
 > Pensado para respuesta a incidentes, e-discovery, auditorías y análisis post-mortem.
@@ -102,3 +107,9 @@ El JSON es una lista de “artifacts” (uno por MBOX). Campos principales:
   - `body`, `body_sha256`
   - `attachments[]` (metadatos)
   - `parse_warnings[]`
+
+---
+
+## Licencia
+
+Distribuido bajo licencia [MIT](LICENSE). © 2026 Miguel Ángel Roldán de Haro ([Mayky23](https://github.com/Mayky23)).
