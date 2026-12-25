@@ -3,7 +3,7 @@
 ![License](https://img.shields.io/badge/license-MIT-green)
 ![Python](https://img.shields.io/badge/Python-3.9%2B-3776AB?logo=python&logoColor=white)
 ![Forensics](https://img.shields.io/badge/MBOX-forense-556B2F)
-![Version](https://img.shields.io/badge/version-1.0.0-blue)
+![Version](https://img.shields.io/badge/version-4.1.0-blue)
 
 Suite forense para **analizar archivos MBOX** (aunque no tengan extensión), extraer metadatos, cuerpos y adjuntos (solo metadatos), y generar informes **PDF / HTML / JSON** sin modificar el original.
 
@@ -20,10 +20,11 @@ Suite forense para **analizar archivos MBOX** (aunque no tengan extensión), ext
   - `Date` (normaliza a **UTC ISO 8601** cuando se puede)
   - `Message-ID`
   - `Body` (`text/plain` o `text/html` convertido a texto)
-  - Adjuntos (**solo metadatos**: nombre, tipo, tamaño)
+  - Adjuntos, también los `inline` y los correos reenviados (**solo metadatos**: nombre, tipo, tamaño y SHA-256)
+- **Integridad de la evidencia**: SHA-256 del MBOX antes y después del análisis
 - Métricas útiles:
   - Top remitentes/destinatarios/asuntos/dominios
-  - Duplicados por `sha256` del cuerpo (si se incluye body)
+  - Duplicados por `sha256` del cuerpo completo (si se incluye body)
   - Conteo de adjuntos
 - Informes:
   - **HTML** con búsqueda y detalles desplegables
@@ -42,7 +43,7 @@ Suite forense para **analizar archivos MBOX** (aunque no tengan extensión), ext
 Instalación rápida:
 
 ```bash
-pip install rich reportlab
+pip install -r requirements.txt
 ```
 
 ---
@@ -52,7 +53,7 @@ pip install rich reportlab
 ### Analizar un MBOX y generar informes
 
 ```bash
-python recovermail.py correo.mbox -o informe
+python RecoverMail.py correo.mbox -o informe
 ```
 
 Genera (por defecto) en el directorio actual:
@@ -64,13 +65,13 @@ Genera (por defecto) en el directorio actual:
 ### Analizar varios archivos
 
 ```bash
-python recovermail.py correo1.mbox correo2.mbox -o caso_001 --outdir resultados
+python RecoverMail.py correo1.mbox correo2.mbox -o caso_001 --outdir resultados
 ```
 
 ### Analizar una carpeta (y subcarpetas)
 
 ```bash
-python recovermail.py ./evidencias_mail/ --recursive -o caso_002 --outdir resultados
+python RecoverMail.py ./evidencias_mail/ --recursive -o caso_002 --outdir resultados
 ```
 
 ---
@@ -89,7 +90,7 @@ python recovermail.py ./evidencias_mail/ --recursive -o caso_002 --outdir result
 Ejemplo “solo JSON, sin body”:
 
 ```bash
-python recovermail.py correo.mbox --no-body --no-html --no-pdf -o salida --outdir out
+python RecoverMail.py correo.mbox --no-body --no-html --no-pdf -o salida --outdir out
 ```
 
 ---
@@ -98,15 +99,30 @@ python recovermail.py correo.mbox --no-body --no-html --no-pdf -o salida --outdi
 
 El JSON es una lista de “artifacts” (uno por MBOX). Campos principales:
 
-- `file`, `count`
+- `file`, `count`, `size_bytes`
+- `sha256` del MBOX e `integrity_ok` (si seguía igual al terminar)
 - `first_date_utc_iso`, `last_date_utc_iso`
 - `top_senders`, `top_recipients`, `top_subjects`, `top_sender_domains`
 - `attachments_total`, `duplicates_by_hash`
 - `emails[]` con:
   - `from_`, `to`, `subject`, `date_utc_iso`, `message_id`
   - `body`, `body_sha256`
-  - `attachments[]` (metadatos)
+  - `attachments[]` (`filename`, `content_type`, `size_bytes`, `sha256`)
   - `parse_warnings[]`
+
+---
+
+## Códigos de salida
+
+- `0`: todo correcto.
+- `1`: no había correos, o algún fichero o informe ha dado problemas (se detallan en pantalla).
+- `2`: no se encontró ninguna ruta válida.
+
+## Pruebas
+
+```bash
+python -m unittest discover -s tests
+```
 
 ---
 

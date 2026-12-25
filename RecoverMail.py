@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
 """
-recovermail.py — Suite forense para análisis y extracción de correos MBOX.
+RecoverMail.py — Suite forense para análisis y extracción de correos MBOX.
 
 Uso rápido
 ---------
-  python recovermail.py correo.mbox -o informe
-  python recovermail.py carpeta_con_mbox/ --recursive -o caso_001 --outdir resultados
+  python RecoverMail.py correo.mbox -o informe
+  python RecoverMail.py carpeta_con_mbox/ --recursive -o caso_001 --outdir resultados
 
 Qué hace
 --------
 - Detecta y analiza archivos MBOX (aunque no tengan extensión).
-- Extrae metadatos (From/To/Cc/Bcc/Subject/Date/Message-ID), cuerpo (texto) y adjuntos (solo metadatos).
+- Extrae metadatos (From/To/Cc/Bcc/Subject/Date/Message-ID), cuerpo (texto) y adjuntos (metadatos y SHA-256).
+- Calcula el SHA-256 de cada MBOX antes y después del análisis para demostrar que no ha cambiado.
 - Normaliza fechas a UTC (ISO 8601) cuando es posible.
 - Genera informes: PDF (resumen + tablas), HTML (buscable + desplegables) y JSON (estructurado).
 - Incluye métricas útiles: top remitentes/asuntos/dominios, duplicados por hash, conteo de adjuntos, etc.
@@ -29,25 +30,26 @@ Notas
 from __future__ import annotations
 
 import argparse
+import glob
 import hashlib
 import html
 import json
-import os
+import mailbox
 import re
-import sys
+from collections import Counter
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from email.header import decode_header, make_header
 from email.message import Message
 from email.utils import getaddresses, parsedate_to_datetime
+from html.parser import HTMLParser
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
-
-import mailbox
+from typing import Any, Iterable, Iterator, List, Optional, Sequence, Tuple
 
 # Dependencias de salida / UI (cargadas con control de error)
 try:
     from rich.console import Console
+    from rich.markup import escape as rich_escape
     from rich.table import Table
     from rich.progress import Progress, SpinnerColumn, TextColumn, BarColumn, TimeElapsedColumn
 except Exception:  # pragma: no cover
@@ -55,14 +57,17 @@ except Exception:  # pragma: no cover
     Table = None  # type: ignore
     Progress = None  # type: ignore
 
+    def rich_escape(texto: str) -> str:  # type: ignore
+        return texto
+
 try:
     from reportlab.lib import colors
-    from reportlab.lib.pagesizes import letter
-    from reportlab.lib.styles import getSampleStyleSheet
+    from reportlab.lib.pagesizes import A4, landscape
+    from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
     from reportlab.platypus import PageBreak, Paragraph, SimpleDocTemplate, Table as PdfTable, TableStyle
 except Exception:  # pragma: no cover
     colors = None  # type: ignore
-    letter = None  # type: ignore
+    A4 = landscape = ParagraphStyle = None  # type: ignore
     getSampleStyleSheet = None  # type: ignore
     PageBreak = None  # type: ignore
     Paragraph = None  # type: ignore
@@ -72,7 +77,7 @@ except Exception:  # pragma: no cover
 
 
 APP_NAME = "RecoverMail"
-APP_VERSION = "4.0"
+APP_VERSION = "4.1.0"
 DEFAULT_MAX_BODY_CHARS = 2000
 DEFAULT_TOP_N = 8
 
@@ -85,6 +90,7 @@ class AttachmentInfo:
     filename: str
     content_type: str
     size_bytes: int
+    sha256: str = ""
 
 
 @dataclass
@@ -118,6 +124,9 @@ class MboxArtifact:
     attachments_total: int
     duplicates_by_hash: int
     emails: List[EmailRecord]
+    size_bytes: int = 0
+    sha256: str = ""
+    integrity_ok: bool = True
     warnings: List[str] = field(default_factory=list)
 
 
@@ -167,16 +176,41 @@ def is_mbox(filepath: Path) -> bool:
     return filepath.suffix.lower() in {".mbox", ".mbx", ".mbxrd", ".mboxo", ".mboxrd"}
 
 
+def decode_raw_header(value: str) -> str:
+    """
+    Recupera los bytes de una cabecera sin codificar (p. ej. 'José' en Latin-1).
+    El módulo email los guarda como caracteres sustitutos, que no se pueden escribir en un informe.
+    """
+    try:
+        value.encode("utf-8")
+        return value
+    except UnicodeEncodeError:
+        raw = value.encode("utf-8", errors="surrogateescape")
+        try:
+            return raw.decode("utf-8")
+        except UnicodeDecodeError:
+            return raw.decode("cp1252", errors="replace")
+
+
+def get_header(msg: Message, name: str) -> str:
+    """Devuelve la primera cabecera con ese nombre como texto (nunca un objeto Header)."""
+    for key, value in msg.raw_items():
+        if key.lower() == name.lower():
+            return decode_raw_header(str(value))
+    return ""
+
+
 def safe_decode_header(value: str) -> str:
     """Decodifica headers MIME (=?utf-8?...?=) de forma robusta."""
     if not value:
         return ""
+    value = decode_raw_header(value)
     try:
         # make_header + decode_header resuelve múltiples partes y encodings
         decoded = str(make_header(decode_header(value)))
-        return decoded.strip()
     except Exception:
-        return value.strip()
+        decoded = value
+    return re.sub(r"\s*[\r\n]+\s*", " ", decoded).strip()
 
 
 def normalize_whitespace(s: str) -> str:
@@ -236,17 +270,51 @@ def sha256_text(text: str) -> str:
     return h.hexdigest()
 
 
-_TAG_RE = re.compile(r"<[^>]+>")
-_WS_RE = re.compile(r"\s+")
+class _TextExtractor(HTMLParser):
+    """Se queda con el texto visible: ignora estilos y scripts y respeta los párrafos."""
+
+    IGNORED = {"script", "style", "head", "template"}
+    BLOCKS = {"address", "blockquote", "br", "div", "h1", "h2", "h3", "h4", "h5", "h6",
+              "hr", "li", "p", "pre", "table", "tr", "ul", "ol"}
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.parts: List[str] = []
+        self.ignoring = ""
+
+    def handle_starttag(self, tag: str, attrs: Any) -> None:
+        if self.ignoring:
+            return
+        if tag in self.IGNORED:
+            self.ignoring = tag
+        elif tag in self.BLOCKS:
+            self.parts.append("\n")
+        elif tag in {"td", "th"}:
+            self.parts.append(" ")
+
+    def handle_endtag(self, tag: str) -> None:
+        # <body> cierra un <head> al que le falte la etiqueta final.
+        if self.ignoring == tag:
+            self.ignoring = ""
+        elif not self.ignoring and tag in self.BLOCKS:
+            self.parts.append("\n")
+
+    def handle_data(self, data: str) -> None:
+        if not self.ignoring:
+            self.parts.append(re.sub(r"\s+", " ", data))
 
 
 def html_to_text_basic(s: str) -> str:
-    # Conversión mínima sin dependencias externas.
-    s = s.replace("\r\n", "\n").replace("\r", "\n")
-    s = _TAG_RE.sub(" ", s)
-    s = html.unescape(s)
-    s = _WS_RE.sub(" ", s).strip()
-    return s
+    """Convierte HTML en texto legible sin dependencias externas."""
+    # Un <head> sin cerrar ocultaría todo el correo: se corta donde empieza <body>.
+    s = re.sub(r"(?is)<head\b.*?(?=</head>|<body\b)", "<head>", s, count=1)
+    s = re.sub(r"(?i)(?<!</head>)<body\b", "</head><body", s, count=1)
+    parser = _TextExtractor()
+    parser.feed(s)
+    parser.close()
+    text = re.sub(r"[ \t\xa0]+", " ", "".join(parser.parts))
+    text = "\n".join(line.strip() for line in text.split("\n"))
+    return re.sub(r"\n{3,}", "\n\n", text).strip()
 
 
 def _payload_to_text(payload: Any, charset: Optional[str]) -> str:
@@ -263,81 +331,83 @@ def _payload_to_text(payload: Any, charset: Optional[str]) -> str:
     return ""
 
 
+def is_attachment(part: Message) -> bool:
+    """
+    Todo lo que no sea texto del propio correo se trata como adjunto, aunque venga
+    marcado como 'inline' o sin Content-Disposition. Así ningún fichero queda fuera del informe.
+    """
+    if part.get_content_disposition() == "attachment" or part.get_filename():
+        return True
+    if part.is_multipart():
+        return part.get_content_type() == "message/rfc822"
+    return part.get_content_type() not in {"text/plain", "text/html"}
+
+
+def iter_parts(msg: Message) -> Iterator[Message]:
+    """Recorre las partes finales sin entrar en los correos adjuntos."""
+    if msg.is_multipart() and not is_attachment(msg):
+        for part in msg.get_payload():
+            yield from iter_parts(part)
+    else:
+        yield msg
+
+
 def extract_body_text(msg: Message, prefer_plain: bool = True) -> Tuple[str, List[str]]:
     """
-    Extrae cuerpo textual ignorando adjuntos.
+    Extrae el cuerpo textual ignorando adjuntos.
     - prefer_plain=True: prioriza text/plain; si no, usa text/html convertido.
     Devuelve: (body_text, warnings)
     """
     warnings: List[str] = []
-    texts_plain: List[str] = []
-    texts_html: List[str] = []
+    plain: List[str] = []
+    rich_text: List[str] = []
 
-    try:
-        if msg.is_multipart():
-            for part in msg.walk():
-                ctype = (part.get_content_type() or "").lower()
-                disp = (part.get("Content-Disposition") or "").lower()
-                if "attachment" in disp:
-                    continue
-                if ctype not in {"text/plain", "text/html"}:
-                    continue
-
-                payload = part.get_payload(decode=True)
-                charset = part.get_content_charset()
-                txt = _payload_to_text(payload, charset)
-
-                if ctype == "text/plain":
-                    texts_plain.append(txt)
-                else:
-                    texts_html.append(txt)
-        else:
-            ctype = (msg.get_content_type() or "").lower()
-            payload = msg.get_payload(decode=True)
-            charset = msg.get_content_charset()
-            txt = _payload_to_text(payload, charset)
-            if ctype == "text/plain":
-                texts_plain.append(txt)
-            elif ctype == "text/html":
-                texts_html.append(txt)
+    for part in iter_parts(msg):
+        if is_attachment(part):
+            continue
+        try:
+            text = _payload_to_text(part.get_payload(decode=True), part.get_content_charset())
+            if part.get_content_type() == "text/html":
+                rich_text.append(html_to_text_basic(text))
             else:
-                # a veces correos raros sin ctype correcto
-                texts_plain.append(txt)
+                plain.append(text)
+        except Exception as e:
+            warnings.append(f"Error extrayendo cuerpo: {e}")
 
-    except Exception as e:
-        warnings.append(f"Error extrayendo cuerpo: {e}")
-
-    body = ""
-    if prefer_plain and any(t.strip() for t in texts_plain):
-        body = "\n\n".join(t.strip() for t in texts_plain if t is not None)
-    elif any(t.strip() for t in texts_html):
-        merged = "\n\n".join(t.strip() for t in texts_html if t is not None)
-        body = html_to_text_basic(merged)
-    else:
-        body = "\n\n".join(t.strip() for t in texts_plain + texts_html if t is not None)
-
-    body = body.replace("\r\n", "\n").replace("\r", "\n").strip()
-    return body, warnings
+    plain_body = "\n\n".join(t.strip() for t in plain if t.strip())
+    html_body = "\n\n".join(t for t in rich_text if t)
+    body = (plain_body or html_body) if prefer_plain else (html_body or plain_body)
+    return body.replace("\r\n", "\n").replace("\r", "\n").strip(), warnings
 
 
-def list_attachments(msg: Message) -> List[AttachmentInfo]:
+def list_attachments(msg: Message) -> Tuple[List[AttachmentInfo], List[str]]:
+    """Devuelve los adjuntos y los avisos de los que no se han podido leer."""
     atts: List[AttachmentInfo] = []
-    try:
-        if not msg.is_multipart():
-            return atts
-        for part in msg.walk():
-            disp = (part.get("Content-Disposition") or "").lower()
-            if "attachment" not in disp:
-                continue
-            filename = safe_decode_header(part.get_filename() or "adjunto_sin_nombre")
-            ctype = (part.get_content_type() or "application/octet-stream").lower()
-            payload = part.get_payload(decode=True)
-            size = len(payload) if isinstance(payload, (bytes, bytearray)) else 0
-            atts.append(AttachmentInfo(filename=filename, content_type=ctype, size_bytes=size))
-    except Exception:
-        # si falla, devolvemos lo que haya (o vacío)
-        pass
-    return atts
+    warnings: List[str] = []
+    for part in iter_parts(msg):
+        if not is_attachment(part):
+            continue
+        filename = safe_decode_header(part.get_filename() or "adjunto_sin_nombre")
+        ctype = part.get_content_type()
+        try:
+            if part.is_multipart():
+                data = b"".join(p.as_bytes() for p in part.get_payload())
+            else:
+                data = part.get_payload(decode=True) or b""
+            digest = hashlib.sha256(data).hexdigest()
+        except Exception as e:
+            warnings.append(f"No se pudo leer el adjunto {filename}: {e}")
+            data, digest = b"", ""
+        atts.append(AttachmentInfo(filename, ctype, len(data), digest))
+    return atts, warnings
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while chunk := f.read(1024 * 1024):
+            h.update(chunk)
+    return h.hexdigest()
 
 
 def iter_input_paths(paths: Sequence[str], recursive: bool) -> Iterable[Path]:
@@ -346,24 +416,21 @@ def iter_input_paths(paths: Sequence[str], recursive: bool) -> Iterable[Path]:
     - Archivos directos
     - Directorios: lista archivos dentro (recursivo opcional)
     """
+    seen = set()
     for p in paths:
-        path = Path(p)
-        if path.is_file():
-            yield path
-        elif path.is_dir():
-            if recursive:
-                for f in path.rglob("*"):
-                    if f.is_file():
-                        yield f
-            else:
-                for f in path.glob("*"):
-                    if f.is_file():
-                        yield f
+        path = Path(p).expanduser()
+        if path.is_dir():
+            found = path.rglob("*") if recursive else path.glob("*")
+        elif path.is_file():
+            found = [path]
         else:
-            # soporte básico de glob (p.ej. *.mbox)
-            for f in Path(".").glob(p):
-                if f.is_file():
-                    yield f
+            # Patrones que no ha expandido la shell (en Windows, *.mbox)
+            found = (Path(f) for f in glob.glob(str(path), recursive=True))
+        for f in sorted(found):
+            # El mismo fichero indicado dos veces contaría los correos por duplicado.
+            if f.is_file() and f.resolve() not in seen:
+                seen.add(f.resolve())
+                yield f
 
 
 # -----------------------------
@@ -377,30 +444,29 @@ def analyze_mbox(
     include_body: bool,
     prefer_plain: bool,
 ) -> Optional[MboxArtifact]:
+    """Analiza un MBOX. Devuelve None si no contiene correos. Lanza OSError si no se puede leer."""
     warnings: List[str] = []
     emails: List[EmailRecord] = []
     dates_utc: List[datetime] = []
     attachments_total = 0
 
-    try:
-        mbox = mailbox.mbox(mbox_path)
-    except Exception as e:
-        warnings.append(f"Error abriendo MBOX: {e}")
-        return None
+    size_bytes = mbox_path.stat().st_size
+    digest = sha256_file(mbox_path)
+    mbox = mailbox.mbox(mbox_path, create=False)
 
     # Nota: mailbox.mbox itera "mensajes" ya parseados; cada msg es email.message.Message
     for idx, msg in enumerate(mbox, start=1):
         parse_warnings: List[str] = []
         try:
             # Headers (decodificados)
-            sender = parse_addresses(msg.get("From", "") or msg.get("from", "")) or "Desconocido"
-            to = parse_addresses(msg.get("To", "") or msg.get("to", "")) or "Desconocido"
-            cc = parse_addresses(msg.get("Cc", "") or msg.get("cc", "")) or ""
-            bcc = parse_addresses(msg.get("Bcc", "") or msg.get("bcc", "")) or ""
-            subject = safe_decode_header(msg.get("Subject", "") or msg.get("subject", "")) or "Sin asunto"
-            raw_date = msg.get("Date", "") or msg.get("date", "") or ""
+            sender = parse_addresses(get_header(msg, "From")) or "Desconocido"
+            to = parse_addresses(get_header(msg, "To")) or "Desconocido"
+            cc = parse_addresses(get_header(msg, "Cc"))
+            bcc = parse_addresses(get_header(msg, "Bcc"))
+            subject = safe_decode_header(get_header(msg, "Subject")) or "Sin asunto"
+            raw_date = get_header(msg, "Date")
             date_display, date_utc_iso = parse_date(raw_date)
-            message_id = normalize_whitespace(msg.get("Message-ID", "") or msg.get("message-id", ""))
+            message_id = normalize_whitespace(get_header(msg, "Message-ID"))
 
             # Fechas para first/last
             if date_utc_iso:
@@ -416,14 +482,15 @@ def analyze_mbox(
             if include_body:
                 body_text, w = extract_body_text(msg, prefer_plain=prefer_plain)
                 parse_warnings.extend(w)
+                # El hash es del cuerpo completo: si fuera del recortado, dos correos que
+                # solo se diferencian al final saldrían como duplicados.
+                body_hash = sha256_text(body_text) if body_text else ""
                 if max_body_chars > 0 and len(body_text) > max_body_chars:
                     body_text = body_text[:max_body_chars] + "\n[... contenido truncado ...]"
-                body_hash = sha256_text(body_text)
-            else:
-                body_hash = ""
 
             # Adjuntos
-            atts = list_attachments(msg)
+            atts, w = list_attachments(msg)
+            parse_warnings.extend(w)
             attachments_total += len(atts)
 
             emails.append(
@@ -447,8 +514,14 @@ def analyze_mbox(
         except Exception as e:
             warnings.append(f"Error parseando mensaje #{idx}: {e}")
 
-    if not emails:
+    mbox.close()
+
+    if not emails and not warnings:
         return None
+
+    integrity_ok = sha256_file(mbox_path) == digest
+    if not integrity_ok:
+        warnings.append("El fichero ha cambiado durante el análisis: el SHA-256 final no coincide.")
 
     # Orden estable por fecha (si existe), si no por id
     def sort_key(e: EmailRecord) -> Tuple[int, str, int]:
@@ -463,8 +536,6 @@ def analyze_mbox(
     subject_list = [e.subject for e in emails if e.subject and e.subject != "Sin asunto"]
 
     def top(items: List[str], n: int) -> List[str]:
-        from collections import Counter
-
         if not items:
             return ["N/D"]
         return [k for k, _ in Counter(items).most_common(n)] or ["N/D"]
@@ -486,17 +557,9 @@ def analyze_mbox(
     top_subjects = top(subject_list, top_n)
     top_sender_domains = top(domains, top_n)
 
-    # Duplicados (por hash de body; si no se incluye body, no aplica)
-    duplicates_by_hash = 0
-    if include_body:
-        seen: Dict[str, int] = {}
-        for e in emails:
-            if not e.body_sha256:
-                continue
-            if e.body_sha256 in seen:
-                duplicates_by_hash += 1
-            else:
-                seen[e.body_sha256] = 1
+    # Duplicados: correos con el mismo cuerpo completo (los vacíos no cuentan)
+    repeated = Counter(e.body_sha256 for e in emails if e.body_sha256)
+    duplicates_by_hash = sum(n - 1 for n in repeated.values())
 
     # first/last
     if dates_utc:
@@ -519,6 +582,9 @@ def analyze_mbox(
         attachments_total=attachments_total,
         duplicates_by_hash=duplicates_by_hash,
         emails=emails,
+        size_bytes=size_bytes,
+        sha256=digest,
+        integrity_ok=integrity_ok,
         warnings=warnings,
     )
 
@@ -536,23 +602,23 @@ def print_summary_table(console: Any, artifacts: List[MboxArtifact]) -> None:
     table = Table(title="Resumen de análisis", show_lines=True)
     table.add_column("Archivo", style="magenta", no_wrap=True)
     table.add_column("Emails", style="green", justify="right")
-    table.add_column("Primera fecha (UTC)", style="yellow")
-    table.add_column("Última fecha (UTC)", style="yellow")
+    table.add_column("Primera fecha", style="yellow", no_wrap=True)
+    table.add_column("Última fecha", style="yellow", no_wrap=True)
     table.add_column("Adjuntos", style="cyan", justify="right")
-    table.add_column("Duplicados (hash)", style="red", justify="right")
+    table.add_column("Duplicados", style="red", justify="right")
     table.add_column("Top remitentes", style="blue")
     table.add_column("Top asuntos", style="blue")
 
     for a in artifacts:
         table.add_row(
-            Path(a.file).name,
+            rich_escape(Path(a.file).name),
             str(a.count),
-            a.first_date_utc_iso,
-            a.last_date_utc_iso,
+            a.first_date_utc_iso[:10],
+            a.last_date_utc_iso[:10],
             str(a.attachments_total),
             str(a.duplicates_by_hash),
-            "\n".join(a.top_senders[:3]) if a.top_senders else "N/D",
-            "\n".join(a.top_subjects[:3]) if a.top_subjects else "N/D",
+            rich_escape("\n".join(a.top_senders[:3])),
+            rich_escape("\n".join(a.top_subjects[:3])),
         )
 
     console.print(table)
@@ -560,7 +626,7 @@ def print_summary_table(console: Any, artifacts: List[MboxArtifact]) -> None:
 
 def export_json(artifacts: List[MboxArtifact], filename: Path) -> None:
     payload = [asdict(a) for a in artifacts]
-    filename.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    filename.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8", errors="replace")
 
 
 def export_html(artifacts: List[MboxArtifact], filename: Path, max_body_chars: int) -> None:
@@ -634,7 +700,7 @@ def export_html(artifacts: List[MboxArtifact], filename: Path, max_body_chars: i
         "<div class='card'>",
         "<h2 style='margin:0 0 10px 0'>Archivos analizados</h2>",
         "<table>",
-        "<tr><th>Archivo</th><th>Emails</th><th>Primera fecha (UTC)</th><th>Última fecha (UTC)</th><th>Adjuntos</th><th>Duplicados</th></tr>",
+        "<tr><th>Archivo</th><th>Emails</th><th>Primera fecha (UTC)</th><th>Última fecha (UTC)</th><th>Adjuntos</th><th>Duplicados</th><th>SHA-256</th></tr>",
     ]
     for a in artifacts:
         parts.append(
@@ -645,6 +711,7 @@ def export_html(artifacts: List[MboxArtifact], filename: Path, max_body_chars: i
             f"<td>{html.escape(a.last_date_utc_iso)}</td>"
             f"<td>{a.attachments_total}</td>"
             f"<td>{a.duplicates_by_hash}</td>"
+            f"<td style='word-break:break-all'>{a.sha256}<br/>{'Verificado tras el análisis' if a.integrity_ok else '<b>HA CAMBIADO DURANTE EL ANÁLISIS</b>'}</td>"
             "</tr>"
         )
     parts += ["</table></div>"]
@@ -683,24 +750,27 @@ def export_html(artifacts: List[MboxArtifact], filename: Path, max_body_chars: i
             else:
                 att_list = "—"
 
-            body_preview = e.body or ""
-            if max_body_chars > 0 and len(body_preview) > max_body_chars:
-                body_preview = body_preview[:max_body_chars] + "\n[... truncado ...]"
-
             # Detalles: body, message-id, raw-date, warnings
             details_parts = [
                 "<details><summary>Ver</summary>",
                 "<div class='muted' style='margin:8px 0'>",
                 f"<div><b>Message-ID:</b> {html.escape(e.message_id or '—')}</div>",
                 f"<div><b>Date raw:</b> {html.escape(e.raw_date or '—')}</div>",
-                f"<div><b>Hash body (sha256):</b> {html.escape(e.body_sha256 or '—')}</div>",
+                f"<div><b>SHA-256 del cuerpo completo:</b> {html.escape(e.body_sha256 or '—')}</div>",
                 "</div>",
             ]
+            if e.attachments:
+                details_parts.append("<div class='muted' style='margin:8px 0'><b>Adjuntos:</b><ul>")
+                details_parts.extend(
+                    f"<li>{html.escape(att.filename)} ({att.size_bytes} B)<br/>SHA-256: {att.sha256 or '—'}</li>"
+                    for att in e.attachments
+                )
+                details_parts.append("</ul></div>")
             if e.parse_warnings:
                 details_parts.append("<div class='muted' style='margin:8px 0'><b>Warnings:</b><ul>")
                 details_parts.extend([f"<li>{html.escape(w)}</li>" for w in e.parse_warnings[:10]])
                 details_parts.append("</ul></div>")
-            details_parts.append("<pre>" + html.escape(body_preview) + "</pre>")
+            details_parts.append("<pre>" + html.escape(e.body) + "</pre>")
             details_parts.append("</details>")
 
             parts.append(
@@ -734,22 +804,35 @@ def export_html(artifacts: List[MboxArtifact], filename: Path, max_body_chars: i
             parts += ["</ul></div>"]
 
     parts += ["</div></body></html>"]
-    filename.write_text("\n".join(parts), encoding="utf-8")
+    filename.write_text("\n".join(parts), encoding="utf-8", errors="replace")
 
 
 def export_pdf(artifacts: List[MboxArtifact], filename: Path) -> None:
     if SimpleDocTemplate is None:
         raise RuntimeError("reportlab no está instalado. Instala 'reportlab' para exportar PDF.")
 
-    doc = SimpleDocTemplate(str(filename), pagesize=letter)
+    margin = 36
+    doc = SimpleDocTemplate(
+        str(filename), pagesize=landscape(A4), title=f"{APP_NAME} — Informe forense",
+        leftMargin=margin, rightMargin=margin, topMargin=margin, bottomMargin=margin,
+    )
     styles = getSampleStyleSheet()
+    cell_style = ParagraphStyle("celda", parent=styles["Normal"], fontSize=7, leading=9)
+
+    def cell(text: str) -> Any:
+        # Paragraph interpreta etiquetas: sin escapar, un asunto con '<' o '&' rompe el PDF.
+        return Paragraph(html.escape(text), cell_style)
+
+    def widths(*shares: float) -> List[float]:
+        return [doc.width * share / sum(shares) for share in shares]
+
     elements: List[Any] = []
 
-    generated_local = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    generated_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S (UTC)")
 
     elements.append(Paragraph(f"{APP_NAME} — Informe forense", styles["Title"]))
     elements.append(Paragraph(f"Versión: {APP_VERSION}", styles["Normal"]))
-    elements.append(Paragraph(f"Generado: {generated_local}", styles["Normal"]))
+    elements.append(Paragraph(f"Generado: {generated_at}", styles["Normal"]))
     elements.append(Paragraph(" ", styles["Normal"]))
 
     # Resumen general
@@ -770,20 +853,20 @@ def export_pdf(artifacts: List[MboxArtifact], filename: Path) -> None:
 
     # Tabla resumen archivos
     elements.append(Paragraph("Archivos analizados", styles["Heading2"]))
-    summary_data = [["Archivo", "Emails", "Primera fecha (UTC)", "Última fecha (UTC)", "Adjuntos", "Duplicados"]]
+    summary_data = [
+        [cell(h) for h in ("Archivo", "Emails", "Primera fecha (UTC)", "Última fecha (UTC)",
+                           "Adjuntos", "Duplicados", "SHA-256")]
+    ]
     for a in artifacts:
-        summary_data.append(
-            [
-                Path(a.file).name,
-                str(a.count),
-                a.first_date_utc_iso,
-                a.last_date_utc_iso,
-                str(a.attachments_total),
-                str(a.duplicates_by_hash),
-            ]
-        )
+        digest = a.sha256 if a.integrity_ok else f"{a.sha256} (HA CAMBIADO DURANTE EL ANÁLISIS)"
+        summary_data.append([
+            cell(value) for value in (
+                Path(a.file).name, str(a.count), a.first_date_utc_iso, a.last_date_utc_iso,
+                str(a.attachments_total), str(a.duplicates_by_hash), digest,
+            )
+        ])
 
-    summary_table = PdfTable(summary_data, repeatRows=1)
+    summary_table = PdfTable(summary_data, repeatRows=1, colWidths=widths(20, 6, 14, 14, 8, 9, 29))
     summary_table.setStyle(
         TableStyle(
             [
@@ -799,35 +882,32 @@ def export_pdf(artifacts: List[MboxArtifact], filename: Path) -> None:
 
     # Detalle por archivo
     for a in artifacts:
-        elements.append(Paragraph(f"Detalle: {Path(a.file).name}", styles["Heading2"]))
+        elements.append(Paragraph(f"Detalle: {html.escape(Path(a.file).name)}", styles["Heading2"]))
         elements.append(
             Paragraph(
                 f"Rango (UTC): {a.first_date_utc_iso} → {a.last_date_utc_iso}<br/>"
                 f"Adjuntos: {a.attachments_total} • Duplicados (hash): {a.duplicates_by_hash}<br/>"
-                f"Top remitentes: {', '.join(a.top_senders)}<br/>"
-                f"Top destinatarios: {', '.join(a.top_recipients)}<br/>"
-                f"Top dominios (From): {', '.join(a.top_sender_domains)}<br/>"
-                f"Top asuntos: {', '.join(a.top_subjects)}",
+                f"Top remitentes: {html.escape(', '.join(a.top_senders))}<br/>"
+                f"Top destinatarios: {html.escape(', '.join(a.top_recipients))}<br/>"
+                f"Top dominios (From): {html.escape(', '.join(a.top_sender_domains))}<br/>"
+                f"Top asuntos: {html.escape(', '.join(a.top_subjects))}",
                 styles["Normal"],
             )
         )
         elements.append(Paragraph(" ", styles["Normal"]))
 
-        data_emails = [["#", "Fecha (UTC)", "De", "Para", "Asunto", "Adjuntos", "Message-ID"]]
+        data_emails = [
+            [cell(h) for h in ("#", "Fecha (UTC)", "De", "Para", "Asunto", "Adj.", "Message-ID")]
+        ]
         for e in a.emails:
-            data_emails.append(
-                [
-                    str(e.id),
-                    (e.date_utc_iso or e.date_display)[:28],
-                    (e.from_ or "")[:45],
-                    (e.to or "")[:45],
-                    (e.subject or "")[:60],
-                    str(len(e.attachments)),
-                    (e.message_id or "")[:36],
-                ]
-            )
+            data_emails.append([
+                cell(value) for value in (
+                    str(e.id), (e.date_utc_iso or e.date_display)[:28], e.from_[:90], e.to[:90],
+                    e.subject[:120], str(len(e.attachments)), e.message_id[:90],
+                )
+            ])
 
-        email_table = PdfTable(data_emails, repeatRows=1)
+        email_table = PdfTable(data_emails, repeatRows=1, colWidths=widths(5, 13, 20, 20, 24, 5, 18))
         email_table.setStyle(
             TableStyle(
                 [
@@ -855,7 +935,7 @@ def export_pdf(artifacts: List[MboxArtifact], filename: Path) -> None:
 # -----------------------------
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        prog="recovermail.py",
+        prog="RecoverMail.py",
         description="Analizador forense de correos MBOX. Genera HTML/PDF/JSON sin modificar el archivo original.",
     )
     p.add_argument(
@@ -920,56 +1000,51 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Optional[List[str]] = None) -> int:
+    """
+    Códigos de salida: 0 correcto; 1 sin correos, o algún fichero o informe ha fallado;
+    2 no hay rutas válidas.
+    """
+    args = build_arg_parser().parse_args(argv)
     console = _console()
     if console:
         print_banner(console)
 
-    args = build_arg_parser().parse_args(argv)
-
-    outdir = Path(args.outdir).expanduser().resolve()
-    outdir.mkdir(parents=True, exist_ok=True)
-
-    include_body = not args.no_body
-    prefer_plain = not args.prefer_html
-
-    # Reunir candidatos
-    candidates = list(iter_input_paths(args.inputs, recursive=args.recursive))
-
-    if not candidates:
+    def say(text: str, style: str = "") -> None:
         if console:
-            console.print("[red]No se encontraron rutas válidas para analizar.[/red]")
+            console.print(rich_escape(text), style=style or None, highlight=False, soft_wrap=True)
         else:
-            print("No se encontraron rutas válidas para analizar.", file=sys.stderr)
+            print(text)
+
+    candidates = list(iter_input_paths(args.inputs, recursive=args.recursive))
+    if not candidates:
+        say("No se encontraron rutas válidas para analizar.", "red")
         return 2
 
-    # Filtrar MBOX
-    mbox_files: List[Path] = []
-    missing: List[str] = []
-    for p in candidates:
-        if not p.exists():
-            missing.append(str(p))
-            continue
-        if is_mbox(p):
-            mbox_files.append(p)
-
+    mbox_files = [path for path in candidates if is_mbox(path)]
     if not mbox_files:
-        if console:
-            console.print("[bold yellow]No se detectaron archivos MBOX válidos.[/bold yellow]")
-        else:
-            print("No se detectaron archivos MBOX válidos.", file=sys.stderr)
+        say("No se detectaron archivos MBOX válidos.", "bold yellow")
         return 1
 
     artifacts: List[MboxArtifact] = []
-    total_emails = 0
+    problems: List[str] = []
 
-    def analyze_one(path: Path) -> Optional[MboxArtifact]:
-        return analyze_mbox(
-            path,
-            max_body_chars=args.max_body_chars,
-            top_n=max(1, args.top),
-            include_body=include_body,
-            prefer_plain=prefer_plain,
-        )
+    def analyze_one(path: Path) -> None:
+        try:
+            artifact = analyze_mbox(
+                path,
+                max_body_chars=args.max_body_chars,
+                top_n=max(1, args.top),
+                include_body=not args.no_body,
+                prefer_plain=not args.prefer_html,
+            )
+        except (OSError, mailbox.Error) as e:
+            problems.append(f"{path}: no se pudo leer ({e})")
+            return
+        if artifact is None:
+            problems.append(f"{path}: no contiene correos")
+            return
+        artifacts.append(artifact)
+        problems.extend(f"{path}: {w}" for w in artifact.warnings)
 
     if console and Progress is not None:
         with Progress(
@@ -981,73 +1056,48 @@ def main(argv: Optional[List[str]] = None) -> int:
             console=console,
         ) as progress:
             task = progress.add_task("mbox", total=len(mbox_files), file="")
-            for f in mbox_files:
-                progress.update(task, file=f.name)
-                art = analyze_one(f)
-                if art:
-                    artifacts.append(art)
-                    total_emails += art.count
+            for path in mbox_files:
+                progress.update(task, file=rich_escape(path.name))
+                analyze_one(path)
                 progress.advance(task)
     else:
-        for f in mbox_files:
-            art = analyze_one(f)
-            if art:
-                artifacts.append(art)
-                total_emails += art.count
+        for path in mbox_files:
+            analyze_one(path)
+
+    if artifacts:
+        total_emails = sum(a.count for a in artifacts)
+        say(f"\nAnálisis completado: {len(artifacts)} archivo(s), {total_emails} correo(s) procesados.",
+            "bold green")
+        print_summary_table(console, artifacts)
+
+    for problem in problems:
+        say(f"Aviso: {problem}", "yellow")
 
     if not artifacts:
-        if console:
-            console.print("[bold yellow]No se pudieron extraer correos de los MBOX.[/bold yellow]")
-        else:
-            print("No se pudieron extraer correos de los MBOX.", file=sys.stderr)
+        say("No se pudieron extraer correos de los MBOX.", "bold yellow")
         return 1
 
-    # Resumen consola
-    if console:
-        console.print(
-            f"\n[bold green]Análisis completado:[/bold green] {len(artifacts)} archivo(s), {total_emails} correo(s) procesados."
-        )
-        print_summary_table(console, artifacts)
-    else:
-        print(f"Análisis completado: {len(artifacts)} archivo(s), {total_emails} correo(s).")
-
-    # Exportaciones
-    base = args.output
-    pdf_file = outdir / f"{base}.pdf"
-    html_file = outdir / f"{base}.html"
-    json_file = outdir / f"{base}.json"
-
-    # JSON
-    if not args.no_json:
-        export_json(artifacts, json_file)
-
-    # HTML
-    if not args.no_html:
-        export_html(artifacts, html_file, max_body_chars=args.max_body_chars)
-
-    # PDF
-    if not args.no_pdf:
+    outdir = Path(args.outdir).expanduser().resolve()
+    outdir.mkdir(parents=True, exist_ok=True)
+    exports = [
+        ("JSON", not args.no_json, lambda f: export_json(artifacts, f)),
+        ("HTML", not args.no_html, lambda f: export_html(artifacts, f, args.max_body_chars)),
+        ("PDF", not args.no_pdf, lambda f: export_pdf(artifacts, f)),
+    ]
+    failed = False
+    say("\nInformes:", "bold green")
+    for name, enabled, export in exports:
+        if not enabled:
+            continue
+        filename = outdir / f"{args.output}.{name.lower()}"
         try:
-            export_pdf(artifacts, pdf_file)
-        except Exception as e:
-            if console:
-                console.print(f"[yellow]No se pudo generar PDF: {e}[/yellow]")
-            else:
-                print(f"No se pudo generar PDF: {e}", file=sys.stderr)
+            export(filename)
+            say(f"► {name}: {filename}", "cyan")
+        except Exception as e:  # Un informe que falla no debe impedir los demás.
+            failed = True
+            say(f"► {name}: no se pudo generar ({e})", "red")
 
-    # Mensajes finales
-    if console:
-        console.print("\n[bold green]Resultados exportados:[/bold green]")
-        if not args.no_html:
-            console.print(f"[cyan]► HTML:[/cyan] {html_file}")
-        if not args.no_pdf:
-            console.print(f"[cyan]► PDF:[/cyan]  {pdf_file}")
-        if not args.no_json:
-            console.print(f"[cyan]► JSON:[/cyan] {json_file}")
-    else:
-        print("Resultados exportados en:", outdir)
-
-    return 0
+    return 1 if failed or problems else 0
 
 
 if __name__ == "__main__":

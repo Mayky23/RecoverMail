@@ -1,2 +1,2 @@
-rich
-reportlab
+rich>=13
+reportlab>=4
